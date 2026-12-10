@@ -30,6 +30,26 @@ constexpr double HAND_OFFSET = -0.107;
 constexpr double OMPL_PLANNING_TIME = 10.0;
 constexpr double JOINT_LIMIT_WARNING_DISTANCE = 0.1;
 
+// How much farther the joint-limit safety margin is allowed to push the arm
+// before it counts as a branch jump rather than a nearby posture.
+//
+// The IK solver prefers solutions that keep every joint at least
+// JOINT_LIMIT_WARNING_DISTANCE away from its limit. That is a soft preference,
+// but it was being applied unconditionally: when the nearby solution sat
+// slightly inside the margin, the solver would happily pick a completely
+// different arm posture that reaches the same pose from the other side.
+//
+// Measured on the LOWER-after-UPPER grasp (target 0.12 m in front of the arm):
+//   closest in-limit solution   0.83 rad   (q5 0.057 rad from its limit)
+//   closest margin solution     6.32 rad   (q5 0.100 rad from its limit)
+// The 6.32 rad solution was chosen, so the arm swung its elbow and wrist right
+// around instead of moving forward - the "wandering" the operator sees.
+//
+// A ratio of 2.0 keeps the margin preference in normal cases (where the margin
+// solution IS the closest, ratio 1.0) and drops it when honouring the margin
+// would cost more than twice the joint travel.
+constexpr double MAX_MARGIN_PENALTY_RATIO = 2.0;
+
 // Trajectory timing.
 //
 // OMPL returns a geometric path: waypoints with no notion of how fast to move
@@ -259,6 +279,32 @@ bool solvePandaIK(
             "No IK solution satisfies the %.1f rad joint-limit safety margin; "
             "falling back to the closest solution within the actual joint limits.",
             JOINT_LIMIT_WARNING_DISTANCE);
+    }
+
+    // Reject a solution that is a branch jump rather than a nearby posture.
+    //
+    // The joint-space distance alone cannot tell the two apart: a long move
+    // legitimately costs a lot of joint travel. What distinguishes a branch
+    // jump is that honouring the joint-limit safety margin costs wildly more
+    // joint travel than ignoring it. Compare the chosen margin solution
+    // against the closest in-limit solution.
+    if (found_margin_solution && found_in_limit_solution &&
+        closest_in_limit_distance > 0.0 &&
+        smallest_distance > MAX_MARGIN_PENALTY_RATIO * closest_in_limit_distance)
+    {
+        RCLCPP_WARN(
+            ik_logger,
+            "Joint-limit safety margin would cost %.4f rad of joint travel "
+            "against %.4f rad for the closest in-limit solution (%.1fx, limit "
+            "%.1fx); using the closer solution and accepting the tighter "
+            "joint-limit clearance of %.4f rad.",
+            smallest_distance, closest_in_limit_distance,
+            smallest_distance / closest_in_limit_distance,
+            MAX_MARGIN_PENALTY_RATIO,
+            closest_in_limit_minimum_limit_distance);
+        closest_solution = closest_in_limit_solution;
+        smallest_distance = closest_in_limit_distance;
+        selected_minimum_limit_distance = closest_in_limit_minimum_limit_distance;
     }
 
     RCLCPP_INFO(
@@ -556,6 +602,18 @@ private:
 
         planning_in_progress_.store(true, std::memory_order_release);
 
+        // Clear the flag on EVERY exit path, including the early returns below.
+        // Those returns used to skip the reset at the end of the function, so a
+        // single failed plan (no IK, collision, planning timeout) left the flag
+        // stuck at true and every later request was rejected with "Motion
+        // planning is already in progress." forever - the planner deadlocked
+        // for the rest of the run.
+        struct PlanningGuard
+        {
+            std::atomic_bool& flag;
+            ~PlanningGuard() { flag.store(false, std::memory_order_release); }
+        } planning_guard{planning_in_progress_};
+
         try
         {
             const auto& grasp_pose = request->grasp_pose;
@@ -617,8 +675,6 @@ private:
             response->trajectory = trajectory_msgs::msg::JointTrajectory();
             RCLCPP_ERROR(this->get_logger(), "%s", response->message.c_str());
         }
-
-        planning_in_progress_.store(false, std::memory_order_release);
     }
 
     void jointCallback(const sensor_msgs::msg::JointState::SharedPtr msg)
