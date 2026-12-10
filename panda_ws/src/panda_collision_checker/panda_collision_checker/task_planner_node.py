@@ -150,32 +150,66 @@ class TaskPlannerNode(Node):
             f"position=({msg.pose.position.x}, {msg.pose.position.y}, {msg.pose.position.z})"
         )
 
-    def _set_red_cube_collision_enabled(self, enabled):
+    def _set_red_cube_collision_enabled(self, enabled, on_done=None):
+        """Ask the collision checker to enable or disable red-cube collisions.
+
+        This must not block. The node runs on a single-threaded executor, so a
+        blocking spin_until_future_complete() inside a callback can never
+        receive the service response - the executor is busy running this very
+        callback. Every call used to burn the full 5 s timeout, which showed up
+        as a dead pause between motions. The worst one was between SETUP and
+        GRASP, where the arm sat motionless for 5 s and it looked like the
+        grasp had been skipped.
+
+        The request is sent asynchronously and `on_done` is invoked once the
+        response arrives, so the caller can chain the next motion without
+        stalling the executor.
+        """
         if not self.red_cube_collision_client.service_is_ready():
-            self.get_logger().warn("/set_red_cube_collision_enabled service is not ready; skipping red-cube collision update.")
-            return False
+            self.get_logger().warn(
+                "/set_red_cube_collision_enabled service is not ready; skipping red-cube collision update."
+            )
+            if on_done is not None:
+                on_done()
+            return
 
         request = SetRedCubeCollisionEnabled.Request()
         request.enabled = bool(enabled)
         future = self.red_cube_collision_client.call_async(request)
-        try:
-            rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
-        except Exception as exc:
-            self.get_logger().error(f"/set_red_cube_collision_enabled service call failed: {exc}")
-            return False
 
-        if not future.done():
-            self.get_logger().warn("/set_red_cube_collision_enabled service call timed out.")
-            return False
+        finished = {"done": False}
+        watchdog = {"timer": None}
 
-        try:
-            response = future.result()
-        except Exception as exc:
-            self.get_logger().error(f"/set_red_cube_collision_enabled service call failed: {exc}")
-            return False
+        def _finish(timeout_message=None):
+            if finished["done"]:
+                return
+            finished["done"] = True
+            if watchdog["timer"] is not None:
+                watchdog["timer"].cancel()
+                watchdog["timer"] = None
+            if timeout_message is not None:
+                self.get_logger().warn(timeout_message)
+            if on_done is not None:
+                on_done()
 
-        self.get_logger().info(response.message)
-        return bool(response.success)
+        def _handle_response(fut):
+            try:
+                response = fut.result()
+            except Exception as exc:
+                self.get_logger().error(
+                    f"/set_red_cube_collision_enabled service call failed: {exc}"
+                )
+            else:
+                self.get_logger().info(response.message)
+            _finish()
+
+        future.add_done_callback(_handle_response)
+
+        # Safety net: if the service never answers, do not stall the sequence.
+        watchdog["timer"] = self.create_timer(
+            5.0,
+            lambda: _finish("/set_red_cube_collision_enabled service call timed out."),
+        )
 
     def _request_setup_motion(self):
         """Request motion to setup/pre-grasp pose."""
@@ -362,8 +396,7 @@ class TaskPlannerNode(Node):
 
         if self.current_state == self.STATE_WAITING_FOR_SETUP:
             self.get_logger().info("Setup motion completed. Disabling red-cube collisions for grasp motion.")
-            self._set_red_cube_collision_enabled(False)
-            self._request_grasp_motion()
+            self._set_red_cube_collision_enabled(False, on_done=self._request_grasp_motion)
         elif self.current_state == self.STATE_WAITING_FOR_GRASP:
             self.get_logger().info("Grasp motion completed. Closing gripper.")
             self.gripper_command_publisher.publish(Bool(data=True))  # Close the gripper
@@ -391,8 +424,7 @@ class TaskPlannerNode(Node):
             )
         elif self.current_state == self.STATE_WAITING_FOR_RETREAT:
             self.get_logger().info("Retreat motion completed. Re-enabling red-cube collisions and returning to idle.")
-            self._set_red_cube_collision_enabled(True)
-            self._request_idle_motion()
+            self._set_red_cube_collision_enabled(True, on_done=self._request_idle_motion)
         elif self.current_state == self.STATE_WAITING_FOR_IDLE:
             self.get_logger().info("Idle motion completed.")
             self.current_state = self.STATE_DONE
@@ -400,7 +432,7 @@ class TaskPlannerNode(Node):
                 self.get_logger().info("Pending drawer target restart detected; starting setup motion again.")
                 self.pending_setup_restart = False
                 self.current_state = self.STATE_IDLE
-                self._set_red_cube_collision_enabled(True)
+                # _request_setup_motion enables red-cube collisions itself.
                 self._request_setup_motion()
         else:
             # Ignore completion signals if not waiting for motion
