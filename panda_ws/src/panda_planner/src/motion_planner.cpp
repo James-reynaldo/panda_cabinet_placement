@@ -64,7 +64,35 @@ constexpr double MAX_MARGIN_PENALTY_RATIO = 2.0;
 // timestamp from a raised-cosine (smoothstep) time scaling, sized so that no
 // joint exceeds MAX_JOINT_VELOCITY. The scaling has zero velocity at both ends,
 // which matters for the grasp: the arm must be stationary when it arrives.
+//
+// The duration must bound ACCELERATION as well as velocity. Sizing it from
+// velocity alone (T = L*pi/(2V)) makes the demanded acceleration
+// a_peak = 2*V^2/L, which explodes on short paths: a 0.39 rad GRASP asks for
+// 1.27 rad/s^2. The arm cannot deliver that, so it falls behind the reference,
+// the trajectory ends while the arm is still moving, and the target freezes -
+// the arm then has to decelerate hard and creep the rest of the way under
+// P-control. Measured over 3 identical runs, every motion was two-phase:
+//
+//   motion     planned   executed   creep    cmd V   actual V   ratio
+//   SETUP        7.46 s    21.8 s   14.4 s    0.500     0.451    0.90
+//   GRASP        1.24 s    12.4 s   11.2 s    0.500     0.227    0.45
+//   PRE_PLACE    3.15 s    15.9 s   12.8 s    0.500     0.365    0.73
+//   PLACE        1.99 s    12.2 s   10.2 s    0.499     0.298    0.60
+//   RETREAT      2.22 s    12.5 s   10.3 s    0.500     0.315    0.63
+//   IDLE         2.34 s    13.2 s   10.9 s    0.500     0.323    0.65
+//
+// SETUP tracks well because it is a long path (2.37 rad, a_peak 0.21); GRASP
+// is the worst because it is short (0.39 rad, a_peak 1.27). Bounding the
+// acceleration makes the reference something the arm can actually follow, so
+// each motion becomes one smooth pass instead of fast-then-crawl.
+//
+// For the raised cosine, peak acceleration is a_peak = L*pi^2/(2*T^2), so
+// requiring a_peak <= MAX_JOINT_ACCELERATION gives T >= sqrt(L*pi^2/(2*a_max)).
+// MAX_JOINT_ACCELERATION is set just under what the arm demonstrably delivers
+// (0.34 rad/s^2 measured at the controller's kp=500, damping_ratio=1), so the
+// reference stays inside the arm's capability instead of outrunning it.
 constexpr double MAX_JOINT_VELOCITY = 0.5;        // rad/s, per joint
+constexpr double MAX_JOINT_ACCELERATION = 0.3;    // rad/s^2, per joint
 constexpr double MIN_TRAJECTORY_DURATION = 1.0;   // s
 constexpr double TRAJECTORY_SAMPLE_PERIOD = 0.05; // s
 
@@ -538,11 +566,19 @@ public:
         const double total_length = arc.back();
 
         // Raised-cosine time scaling: s(t) = L/2 * (1 - cos(pi*t/T)).
-        // Peak velocity is L*pi/(2T), so pick T to keep it under the limit.
+        // Peak velocity is L*pi/(2T) and peak acceleration is L*pi^2/(2T^2),
+        // so T must satisfy BOTH limits. Sizing from velocity alone leaves
+        // short paths demanding more acceleration than the arm can deliver,
+        // which is what made every motion end in a 10-14 s creep.
         constexpr double PI = 3.14159265358979323846;
+        const double duration_for_velocity =
+            total_length * PI / (2.0 * MAX_JOINT_VELOCITY);
+        const double duration_for_acceleration =
+            std::sqrt(total_length * PI * PI / (2.0 * MAX_JOINT_ACCELERATION));
         const double duration = std::max(
-            MIN_TRAJECTORY_DURATION,
-            total_length * PI / (2.0 * MAX_JOINT_VELOCITY));
+            {MIN_TRAJECTORY_DURATION,
+             duration_for_velocity,
+             duration_for_acceleration});
 
         const std::size_t num_samples = std::max<std::size_t>(
             2,
@@ -581,8 +617,11 @@ public:
 
         RCLCPP_INFO(this->get_logger(),
                     "OMPL found a collision-free path with %zu points. Path length %.4f rad, "
-                    "time-parameterised to %.2f s (peak joint velocity %.2f rad/s).",
-                    trajectory_msg.points.size(), total_length, duration, MAX_JOINT_VELOCITY);
+                    "time-parameterised to %.2f s (peak joint velocity %.2f rad/s, "
+                    "peak joint acceleration %.2f rad/s^2).",
+                    trajectory_msg.points.size(), total_length, duration,
+                    total_length * PI / (2.0 * duration),
+                    total_length * PI * PI / (2.0 * duration * duration));
         return true;
     }
 
