@@ -16,3 +16,10 @@ collision_test.png
 
 # Diagnostic output written by panda_ws/phase0_observer.py
 phase0_exit.csv
+
+# Raw screen recordings. docs/demo.gif and docs/demo.mp4 are the encoded
+# versions that actually ship; the multi-megabyte source stays out of history.
+/*.mp4
+/*.mov
+/*.webm
+/*.mkv

@@ -16,13 +16,18 @@ is Python.
 
 ## Demo
 
-```bash
-ros2 topic pub --once /drawer_target std_msgs/msg/String "{data: 'lower'}"
-```
+![The Panda arm picking up the cube and placing it in the cabinet](docs/demo.gif)
 
 The arm moves to a pre-grasp pose, closes the gripper on the cube, carries it
 to the drawer, releases it, retreats straight out of the compartment, and
 returns to idle. Sending `upper` instead targets the upper compartment.
+
+```bash
+ros2 topic pub --once /drawer_target std_msgs/msg/String "{data: 'lower'}"
+```
+
+A higher-quality copy of the recording is in
+[`docs/demo.mp4`](docs/demo.mp4) (H.264, 1280×796, 22 s).
 
 ---
 
