@@ -136,6 +136,16 @@ class MujocoNode(Node):
         # 0.06 rad at all, which is why tightening this alone stalled the run.
         self.position_tolerance = 0.01
 
+        # Position alone is not enough to call a motion finished. The arm can be
+        # passing THROUGH the tolerance band at full speed, and the task planner
+        # reacts to /motion_completed by closing the gripper 0.25 s later - so a
+        # completion published mid-motion means the gripper closes while the arm
+        # is still travelling. Require the joints to be genuinely at rest, and
+        # for that rest to persist, before publishing.
+        self.velocity_tolerance = 0.02   # rad/s, per joint
+        self.settle_time = 0.3           # s the arm must stay still
+        self._settled_since = None
+
         self.cube_pose_publisher = self.create_publisher(PoseStamped, 'cube_pose', 10)
         self.panda_base_pose_publisher = self.create_publisher(PoseStamped, 'panda_base_pose', 10)
         self.panda_joint_state_publisher = self.create_publisher(JointState, 'panda_joint_states', 10)
@@ -264,6 +274,7 @@ class MujocoNode(Node):
         self._trajectory = points
         self._trajectory_start = self.get_clock().now().nanoseconds * 1e-9
         self._trajectory_completed_published = False  # Reset flag for new trajectory
+        self._settled_since = None  # Reset the settle timer for the new motion
         self.get_logger().info(f"Received trajectory with {len(points)} points. Target duration: {points[-1][0]:.3f}s")
 
     def gripper_command_callback(self, msg):
@@ -443,20 +454,38 @@ class MujocoNode(Node):
             # Get actual joint positions from robot
             robot = self.env.robots[0]
             actual_qpos = np.asarray(robot._joint_positions, dtype=np.float64)
+            actual_qvel = np.asarray(robot._joint_velocities, dtype=np.float64)
             target_qpos = self._trajectory[-1][1]
             
             # Calculate absolute joint position errors
             joint_errors = np.abs(actual_qpos - target_qpos)
             max_error = np.max(joint_errors)
-            
-            # Check if within tolerance
-            if max_error < self.position_tolerance:
+            max_velocity = np.max(np.abs(actual_qvel))
+
+            # The arm must be both at the target AND at rest. Checking position
+            # alone lets a motion be declared complete while the arm is still
+            # sweeping through the tolerance band, which is what made the
+            # gripper close before the grasp approach had actually finished.
+            at_target = max_error < self.position_tolerance
+            at_rest = max_velocity < self.velocity_tolerance
+
+            if at_target and at_rest:
+                if self._settled_since is None:
+                    self._settled_since = now
+                settled_for = now - self._settled_since
+            else:
+                self._settled_since = None
+                settled_for = 0.0
+
+            # Check if within tolerance and settled
+            if at_target and at_rest and settled_for >= self.settle_time:
                 completion_msg = Bool(data=True)
                 self.motion_completed_publisher.publish(completion_msg)
                 self._trajectory_completed_published = True
                 self.get_logger().info(
                     f"Trajectory execution completed. Final max joint position error: {max_error:.6f} rad "
-                    f"(tolerance: {self.position_tolerance} rad). Published /motion_completed."
+                    f"(tolerance: {self.position_tolerance} rad), max joint velocity: {max_velocity:.6f} rad/s "
+                    f"(tolerance: {self.velocity_tolerance} rad/s). Published /motion_completed."
                 )
                 # Keep commanding the final pose for a short hold period so
                 # the robot does not drift due to gravity if no new plan
@@ -473,7 +502,8 @@ class MujocoNode(Node):
                 # Still settling; keep commanding final position (done in _interpolate_trajectory)
                 self.get_logger().debug(
                     f"Robot settling towards target. Max joint error: {max_error:.6f} rad "
-                    f"(tolerance: {self.position_tolerance} rad)"
+                    f"(tolerance: {self.position_tolerance} rad), max joint velocity: "
+                    f"{max_velocity:.6f} rad/s (tolerance: {self.velocity_tolerance} rad/s)"
                 )
 
     def publish_cube_pose(self):

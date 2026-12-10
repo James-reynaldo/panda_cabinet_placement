@@ -30,6 +30,24 @@ constexpr double HAND_OFFSET = -0.107;
 constexpr double OMPL_PLANNING_TIME = 10.0;
 constexpr double JOINT_LIMIT_WARNING_DISTANCE = 0.1;
 
+// Trajectory timing.
+//
+// OMPL returns a geometric path: waypoints with no notion of how fast to move
+// between them. The previous code stamped them 0.1 s apart regardless of the
+// distance involved, so a 3.04 rad path and a 0.52 rad path both claimed to
+// take 0.1 s. The simulator interpolates against those stamps, so it was told
+// to cover the entire path in 0.1 s. It cannot - the joint position controller
+// clips each step to +-0.1 rad - so the arm simply ran at the clip limit and
+// the trajectory finished long before its nominal duration.
+//
+// Instead the path is resampled at a fixed period and each sample is given a
+// timestamp from a raised-cosine (smoothstep) time scaling, sized so that no
+// joint exceeds MAX_JOINT_VELOCITY. The scaling has zero velocity at both ends,
+// which matters for the grasp: the arm must be stationary when it arrives.
+constexpr double MAX_JOINT_VELOCITY = 0.5;        // rad/s, per joint
+constexpr double MIN_TRAJECTORY_DURATION = 1.0;   // s
+constexpr double TRAJECTORY_SAMPLE_PERIOD = 0.05; // s
+
 static constexpr double PANDA_BASE_X = 0.0;
 static constexpr double PANDA_BASE_Y = -0.65;
 static constexpr double PANDA_BASE_Z = 0.912;
@@ -423,27 +441,102 @@ public:
         trajectory_msg.header.stamp = this->now();
         trajectory_msg.header.frame_id = "world";
         trajectory_msg.joint_names = current_joint_names_;
-        trajectory_msg.points.resize(path.getStateCount());
 
-        const double dt = path.getStateCount() > 1 ? 0.1 : 0.0;
+        // Collect the geometric waypoints.
+        std::vector<std::array<double, 7>> waypoints;
+        waypoints.reserve(path.getStateCount());
         for (std::size_t i = 0; i < path.getStateCount(); ++i)
         {
             const auto* state = path.getState(i)->as<ompl::base::RealVectorStateSpace::StateType>();
+            std::array<double, 7> q{};
+            for (std::size_t j = 0; j < 7; ++j)
+            {
+                q[j] = state->values[j];
+            }
+            waypoints.push_back(q);
+        }
+
+        if (waypoints.size() < 2)
+        {
+            // Degenerate path: the goal is the current configuration.
+            trajectory_msgs::msg::JointTrajectoryPoint point;
+            point.positions.assign(7, 0.0);
+            if (!waypoints.empty())
+            {
+                for (std::size_t j = 0; j < 7; ++j)
+                {
+                    point.positions[j] = waypoints.front()[j];
+                }
+            }
+            point.velocities.assign(7, 0.0);
+            point.accelerations.assign(7, 0.0);
+            point.time_from_start = rclcpp::Duration::from_seconds(0.0);
+            trajectory_msg.points.push_back(point);
+            RCLCPP_INFO(this->get_logger(), "Path is a single configuration; emitting a stationary trajectory.");
+            return true;
+        }
+
+        // Cumulative arc length along the path. The step between two waypoints
+        // is the largest single-joint change, not the Euclidean norm, so that
+        // bounding the arc-length rate bounds every individual joint.
+        std::vector<double> arc(waypoints.size(), 0.0);
+        for (std::size_t i = 1; i < waypoints.size(); ++i)
+        {
+            double step = 0.0;
+            for (std::size_t j = 0; j < 7; ++j)
+            {
+                step = std::max(step, std::abs(waypoints[i][j] - waypoints[i - 1][j]));
+            }
+            arc[i] = arc[i - 1] + step;
+        }
+        const double total_length = arc.back();
+
+        // Raised-cosine time scaling: s(t) = L/2 * (1 - cos(pi*t/T)).
+        // Peak velocity is L*pi/(2T), so pick T to keep it under the limit.
+        constexpr double PI = 3.14159265358979323846;
+        const double duration = std::max(
+            MIN_TRAJECTORY_DURATION,
+            total_length * PI / (2.0 * MAX_JOINT_VELOCITY));
+
+        const std::size_t num_samples = std::max<std::size_t>(
+            2,
+            static_cast<std::size_t>(std::ceil(duration / TRAJECTORY_SAMPLE_PERIOD)) + 1);
+        trajectory_msg.points.resize(num_samples);
+
+        for (std::size_t k = 0; k < num_samples; ++k)
+        {
+            const double t = duration * static_cast<double>(k) / static_cast<double>(num_samples - 1);
+            const double fraction = 0.5 * (1.0 - std::cos(PI * t / duration));
+            const double target_arc = fraction * total_length;
+
+            // Locate the path segment containing target_arc.
+            std::size_t seg = 0;
+            while (seg + 2 < waypoints.size() && arc[seg + 1] < target_arc)
+            {
+                ++seg;
+            }
+            const double seg_length = arc[seg + 1] - arc[seg];
+            const double alpha = seg_length > 1e-12
+                ? (target_arc - arc[seg]) / seg_length
+                : 0.0;
+
             trajectory_msgs::msg::JointTrajectoryPoint point;
             point.positions.resize(7);
             point.velocities.resize(7, 0.0);
             point.accelerations.resize(7, 0.0);
-
             for (std::size_t j = 0; j < 7; ++j)
             {
-                point.positions[j] = state->values[j];
+                point.positions[j] = waypoints[seg][j]
+                    + alpha * (waypoints[seg + 1][j] - waypoints[seg][j]);
             }
-
-            point.time_from_start = rclcpp::Duration::from_seconds(static_cast<double>(i) * dt);
-            trajectory_msg.points[i] = point;
+            point.time_from_start = rclcpp::Duration::from_seconds(t);
+            trajectory_msg.points[k] = point;
         }
 
-        RCLCPP_INFO(this->get_logger(), "OMPL found a collision-free path with %zu points.", trajectory_msg.points.size());
+        RCLCPP_INFO(this->get_logger(),
+                    "OMPL found a collision-free path with %zu points. Path length %.4f rad, "
+                    "time-parameterised to %.2f s (peak joint velocity %.2f rad/s).",
+                    trajectory_msg.points.size(), total_length, duration, MAX_JOINT_VELOCITY);
         return true;
     }
 
