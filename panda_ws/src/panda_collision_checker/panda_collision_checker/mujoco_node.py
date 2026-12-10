@@ -272,10 +272,25 @@ class MujocoNode(Node):
             return
 
         self._trajectory = points
-        self._trajectory_start = self.get_clock().now().nanoseconds * 1e-9
+        self._trajectory_start = self._sim_time()
         self._trajectory_completed_published = False  # Reset flag for new trajectory
         self._settled_since = None  # Reset the settle timer for the new motion
         self.get_logger().info(f"Received trajectory with {len(points)} points. Target duration: {points[-1][0]:.3f}s")
+
+    def _sim_time(self):
+        """Current simulation time in seconds.
+
+        Trajectory playback must be timed against the simulator, not the ROS
+        wall clock. The sim runs at roughly 0.5x realtime under Xvfb, so a
+        trajectory stamped against wall clock only gets about half of its
+        control steps before the commanded target freezes. The arm then has to
+        creep the rest of the way under P-control, which is what made the
+        placement motion look like it dropped and then hesitated.
+
+        robosuite advances env.cur_time by control_timestep on every step(), so
+        it is exactly the clock the trajectory should be played against.
+        """
+        return float(self.env.cur_time)
 
     def gripper_command_callback(self, msg):
         """Handle gripper open/close command."""
@@ -287,7 +302,7 @@ class MujocoNode(Node):
         if self._trajectory is None or self._trajectory_start is None:
             return None
 
-        now = self.get_clock().now().nanoseconds * 1e-9
+        now = self._sim_time()
         elapsed = now - self._trajectory_start
 
         if elapsed <= self._trajectory[0][0]:
@@ -445,7 +460,7 @@ class MujocoNode(Node):
         if self._trajectory_completed_published:
             return  # Already published for this trajectory
 
-        now = self.get_clock().now().nanoseconds * 1e-9
+        now = self._sim_time()
         elapsed = now - self._trajectory_start
         trajectory_duration = self._trajectory[-1][0]
 
@@ -492,7 +507,7 @@ class MujocoNode(Node):
                 # arrives immediately. Replace the trajectory with a
                 # two-point hold (start=end=target_qpos).
                 hold_seconds = 5.0
-                now = self.get_clock().now().nanoseconds * 1e-9
+                now = self._sim_time()
                 self._trajectory = [
                     (0.0, target_qpos.copy()),
                     (hold_seconds, target_qpos.copy()),
