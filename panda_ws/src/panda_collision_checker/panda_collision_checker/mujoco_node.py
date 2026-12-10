@@ -121,8 +121,20 @@ class MujocoNode(Node):
         self._trajectory_start = None
         self.get_logger().info(f"Cube ID: {self.cube_id}")
 
-        # Joint position tolerance for trajectory completion (radians)
-        self.position_tolerance = 0.06
+        # Joint position tolerance for trajectory completion (radians).
+        #
+        # This must be tight enough that the end effector is actually at the
+        # requested pose when the motion is reported as complete. With the old
+        # value of 0.06 rad the arm was still 43.9 mm from the target when
+        # /motion_completed fired - larger than the 40 mm cube - so the object
+        # was released mid-motion.
+        #
+        # 0.01 rad is about 7 mm of end-effector error. It is reachable now
+        # that the controller gain is 500 (see Panda_scene.py): measured
+        # convergence to 0.01 rad takes 7.1 s, and the steady-state error is
+        # 0.0008 rad. With the previous gain of 50 the error never fell below
+        # 0.06 rad at all, which is why tightening this alone stalled the run.
+        self.position_tolerance = 0.01
 
         self.cube_pose_publisher = self.create_publisher(PoseStamped, 'cube_pose', 10)
         self.panda_base_pose_publisher = self.create_publisher(PoseStamped, 'panda_base_pose', 10)

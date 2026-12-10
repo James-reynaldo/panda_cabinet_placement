@@ -19,11 +19,24 @@ class TaskPlannerNode(Node):
     STATE_WAITING_FOR_PLACE = 5
     STATE_WAITING_FOR_IDLE = 6
     STATE_DONE = 7
+    STATE_WAITING_FOR_GRIPPER_OPEN = 8
 
     def __init__(self):
         super().__init__('task_planner_node')
-        # Setup planner: offset=0.13 for approach position
-        self.setup_planner = TaskPlanner(grasp_offset=-0.13)
+        # Setup planner: stand-off pose the arm moves to before approaching.
+        #
+        # This offset is measured along the gripper's approach axis, which maps
+        # to world +Y, so a more negative value stands further back from the
+        # cube. Measured clearance from the gripper geoms to the cube at the
+        # resulting SETUP pose (negative = penetrating):
+        #   offset   hand     finger   finger pad
+        #   -0.13   +0.0409   +0.0008   +0.0055   <- fingers already touching
+        #   -0.15   +0.0609   +0.0208   +0.0255
+        #   -0.20   +0.1109   +0.0708   +0.0755
+        # At -0.13 the fingers are 0.8 mm from the cube, so the arm nudges it
+        # while travelling to the setup pose and the cube is already displaced
+        # before the grasp even starts. -0.20 gives ~7 cm of finger clearance.
+        self.setup_planner = TaskPlanner(grasp_offset=-0.20)
         # Grasp planner: offset=0 for actual grasp position
         self.grasp_planner = TaskPlanner(grasp_offset=-0.08)
         # Pre-place planner: approach the drawer with a 13 cm offset.
@@ -37,11 +50,30 @@ class TaskPlannerNode(Node):
         self.grasp_pose = None
         # Target inside the lower drawer, expressed in the cube_pose/world frame.
         self.target_drawer_position = None
-        self.lower_drawer_position = np.array([0.0, 0.1, 0.93])  # Adjusted to be above the drawer for placement
+        # The cube is 40x40x100 mm with its origin at its centre, and it is
+        # carried with the 100 mm axis vertical.
+        #
+        # Compartment geometry, measured from the live model (world AABBs):
+        #   cabinet_bottom   z 0.8000..0.8300  <- lower compartment FLOOR = 0.8300
+        #   cabinet_shelf_1  z 0.9430..0.9670  <- lower compartment CEILING = 0.9430
+        # so the compartment is 113 mm tall and the 100 mm cube has 13 mm slack.
+        #
+        # For the cube's base to rest on the floor its centre must be at
+        # z = 0.8300 + 0.0500 = 0.8800, i.e. an end-effector target of ~0.8816.
+        # That is NOT reachable: an IK sweep at this y shows no solution for
+        # z 0.880..0.890 (the arm cannot get that low this far into the
+        # cabinet). The lowest reachable z here is ~0.895, and even that is
+        # within 0.1 rad of a joint limit.
+        #
+        # 0.903 is used instead. The cube is released 12.7 mm above the floor,
+        # drops, and settles with its base exactly on the floor (measured:
+        # bottom 0.8300) without sliding - the drop is harmless.
+        self.lower_drawer_position = np.array([0.0, 0.1, 0.903])
         self.upper_drawer_position = np.array([0.0, 0.1, 1.07])  # Adjusted to be above the drawer for placement
         self.pre_place_pose = None
         self.place_pose = None
         self.gripper_close_timer = None
+        self.gripper_open_timer = None
         self.pending_setup_restart = False
 
 
@@ -252,6 +284,15 @@ class TaskPlannerNode(Node):
         self.get_logger().info("Gripper closed. Requesting lower-drawer pre-place motion.")
         self._request_pre_place_motion()
 
+    def _open_gripper_then_request_idle(self):
+        """Give the gripper command time to open before retreating from the cube."""
+        if self.gripper_open_timer is not None:
+            self.gripper_open_timer.cancel()
+            self.gripper_open_timer = None
+
+        self.get_logger().info("Gripper opened. Requesting idle motion.")
+        self._request_idle_motion()
+
     def _send_plan_request(self, pose_tuple, motion_type):
         """Send a motion plan request to the motion planner."""
         position, orientation = pose_tuple
@@ -305,7 +346,13 @@ class TaskPlannerNode(Node):
             self.gripper_command_publisher.publish(Bool(data=False))  # Release the cube
             self._set_red_cube_collision_enabled(True)
             self.get_logger().info("Red-cube collisions re-enabled before returning to idle motion.")
-            self._request_idle_motion()
+            self.current_state = self.STATE_WAITING_FOR_GRIPPER_OPEN
+            # The simulator applies gripper commands in its control loop. Wait
+            # for the fingers to actually open before planning the exit, so the
+            # retreat does not start while they are still gripping the cube.
+            self.gripper_open_timer = self.create_timer(
+                0.25, self._open_gripper_then_request_idle
+            )
         elif self.current_state == self.STATE_WAITING_FOR_IDLE:
             self.get_logger().info("Idle motion completed.")
             self.current_state = self.STATE_DONE
