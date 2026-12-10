@@ -20,6 +20,7 @@ class TaskPlannerNode(Node):
     STATE_WAITING_FOR_IDLE = 6
     STATE_DONE = 7
     STATE_WAITING_FOR_GRIPPER_OPEN = 8
+    STATE_WAITING_FOR_RETREAT = 9
 
     def __init__(self):
         super().__init__('task_planner_node')
@@ -70,8 +71,14 @@ class TaskPlannerNode(Node):
         # bottom 0.8300) without sliding - the drop is harmless.
         self.lower_drawer_position = np.array([0.0, 0.1, 0.903])
         self.upper_drawer_position = np.array([0.0, 0.1, 1.07])  # Adjusted to be above the drawer for placement
+        # How far to pull straight back out of the compartment after releasing
+        # the cube, measured along -Y from the placement pose. 0.15 m puts the
+        # end effector at y = -0.05, well clear of the front opening (y = 0.15)
+        # and of the cube, and is reachable with a 0.19 rad joint-limit margin.
+        self.retreat_distance = 0.15
         self.pre_place_pose = None
         self.place_pose = None
+        self.retreat_pose = None
         self.gripper_close_timer = None
         self.gripper_open_timer = None
         self.pending_setup_restart = False
@@ -284,14 +291,42 @@ class TaskPlannerNode(Node):
         self.get_logger().info("Gripper closed. Requesting lower-drawer pre-place motion.")
         self._request_pre_place_motion()
 
-    def _open_gripper_then_request_idle(self):
+    def _open_gripper_then_request_retreat(self):
         """Give the gripper command time to open before retreating from the cube."""
         if self.gripper_open_timer is not None:
             self.gripper_open_timer.cancel()
             self.gripper_open_timer = None
 
-        self.get_logger().info("Gripper opened. Requesting idle motion.")
-        self._request_idle_motion()
+        self.get_logger().info("Gripper opened. Requesting straight retreat out of the drawer.")
+        self._request_retreat_motion()
+
+    def _request_retreat_motion(self):
+        """Pull straight back along -Y, out of the compartment, before going idle.
+
+        Planning the idle pose directly from the placement pose produces a
+        joint-space arc: measured, the end effector dips ~11 mm while it
+        travels backwards. The open fingers sweep down through the cube on the
+        way and drag it ~20 mm forward, until it overhangs the front lip.
+
+        Retreating to a nearby pose first keeps the move short, and because the
+        target keeps the placement z the end effector leaves the compartment
+        horizontally instead of dipping. The long move to the idle pose then
+        starts from outside the cabinet, where there is nothing to drag.
+        """
+        if self.grasp_pose is None or self.target_drawer_position is None:
+            self.get_logger().error("No placement pose available; cannot request retreat motion.")
+            self.current_state = self.STATE_IDLE
+            return
+
+        self.current_state = self.STATE_WAITING_FOR_RETREAT
+
+        retreat_position = np.array([
+            self.target_drawer_position[0],
+            self.target_drawer_position[1] - self.retreat_distance,
+            self.target_drawer_position[2],
+        ])
+        self.retreat_pose = (retreat_position, self.grasp_pose[1])
+        self._send_plan_request(self.retreat_pose, "RETREAT")
 
     def _send_plan_request(self, pose_tuple, motion_type):
         """Send a motion plan request to the motion planner."""
@@ -344,15 +379,20 @@ class TaskPlannerNode(Node):
         elif self.current_state == self.STATE_WAITING_FOR_PLACE:
             self.get_logger().info("Lower-drawer placement motion completed. Opening gripper.")
             self.gripper_command_publisher.publish(Bool(data=False))  # Release the cube
-            self._set_red_cube_collision_enabled(True)
-            self.get_logger().info("Red-cube collisions re-enabled before returning to idle motion.")
             self.current_state = self.STATE_WAITING_FOR_GRIPPER_OPEN
             # The simulator applies gripper commands in its control loop. Wait
-            # for the fingers to actually open before planning the exit, so the
+            # for the fingers to actually open before retreating, so the
             # retreat does not start while they are still gripping the cube.
+            # Red-cube collisions stay disabled until the retreat is finished:
+            # the arm is still inside the compartment, and enabling the check
+            # here makes the planner detour around the cube it just released.
             self.gripper_open_timer = self.create_timer(
-                0.25, self._open_gripper_then_request_idle
+                0.25, self._open_gripper_then_request_retreat
             )
+        elif self.current_state == self.STATE_WAITING_FOR_RETREAT:
+            self.get_logger().info("Retreat motion completed. Re-enabling red-cube collisions and returning to idle.")
+            self._set_red_cube_collision_enabled(True)
+            self._request_idle_motion()
         elif self.current_state == self.STATE_WAITING_FOR_IDLE:
             self.get_logger().info("Idle motion completed.")
             self.current_state = self.STATE_DONE
