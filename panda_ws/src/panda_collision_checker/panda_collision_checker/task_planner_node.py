@@ -82,6 +82,25 @@ class TaskPlannerNode(Node):
         self.gripper_close_timer = None
         self.gripper_open_timer = None
         self.pending_setup_restart = False
+        # How much to raise the grasp target when the planner reports the pose
+        # as unreachable. See _retry_grasp_higher for the measurements behind
+        # these values. Tried in order, one per failed attempt.
+        self.GRASP_RETRY_HEIGHTS = (0.0245, 0.0415, 0.0585)
+        self._grasp_retry_index = 0
+        self._grasp_base_position = None
+        # Set once the cube has been released into a drawer. The cube then rests
+        # at y ~= 0.184, past the drawer front (y = 0.15), and its centre sits
+        # at z = 0.8799. A grasp target derived from that centre is at the edge
+        # of the arm's reach: an IK sweep shows the near branch disappears
+        # between y = 0.080 and y = 0.104 because q2 would have to exceed its
+        # 1.6728 rad limit. Only the elbow-down branch survives, and it needs a
+        # 5.41 rad (~310 degree) swing on q5 - the "arm rotates almost a full
+        # turn instead of moving forward" the operator sees.
+        #
+        # Raising the grasp target brings the near branch back (see
+        # _retry_grasp_higher), so retrieval works. This flag only records that
+        # the cube is in a drawer, for logging.
+        self.cube_placed = False
 
 
         self.pose_subscription = self.create_subscription(
@@ -221,9 +240,23 @@ class TaskPlannerNode(Node):
             self.get_logger().warn("No drawer target defined yet; waiting before requesting setup motion.")
             return
 
+        if self.cube_placed:
+            # The cube is in a drawer. That is fine - the grasp target is
+            # raised automatically when the low pose is unreachable (see
+            # _retry_grasp_higher), so a retrieval sequence works. Just note it
+            # so the log makes the situation clear.
+            self.get_logger().info(
+                "Cube is already in a drawer; starting a retrieval sequence."
+            )
+
         if self.current_state != self.STATE_IDLE:
             # Timer is no longer needed; cancel it
             return
+
+        # The startup timer has done its job once a sequence actually starts.
+        if self.setup_timer is not None:
+            self.setup_timer.cancel()
+            self.setup_timer = None
 
         self._set_red_cube_collision_enabled(True)
         self.current_state = self.STATE_WAITING_FOR_SETUP
@@ -272,8 +305,64 @@ class TaskPlannerNode(Node):
         # Generate grasp pose using zero offset (actual grasp position)
         grasp_position, grasp_orientation = self.grasp_planner.generate_grasp_pose(cube_pos, cube_ori)
         self.grasp_pose = (grasp_position, grasp_orientation)
+        # Remember the unmodified target: the retry heights are absolute offsets
+        # from it, not increments on the previous attempt.
+        self._grasp_base_position = np.array(grasp_position, dtype=float)
+        self._grasp_retry_index = 0
 
         self._send_plan_request(self.grasp_pose, "GRASP")
+
+    def _retry_grasp_higher(self):
+        """Retry the grasp from a higher target after an unreachable pose.
+
+        The grasp target is derived from the cube's CENTRE height. Once the cube
+        has been placed in the lower drawer it settles with its centre at
+        z = 0.8799, so the target lands at z = 0.8785 - and an IK sweep at that
+        depth shows the near branch disappears there. Only the elbow-down branch
+        survives, and it needs a 5.41 rad (~310 degree) swing on q5, which is
+        the "arm rotates almost a full turn" the operator sees.
+
+        Raising the target brings the near branch back:
+
+            grasp z    in-limit solutions   nearest     q5
+            0.8785            1             5.752 rad   +2.711   <- wild branch
+            0.8900            0             -           -        <- unreachable
+            0.9030            2             0.952 rad   -2.533   <- near branch
+            0.9200            4             0.836 rad   -2.606
+
+        The cube is 100 mm tall (top at 0.9299) and the compartment ceiling is
+        at 0.9430, so grasping at 0.903 is still 23 mm above the cube's centre -
+        a valid grip on the cube body, and it fits under the ceiling.
+
+        Returns True if another attempt was dispatched.
+        """
+        if self.grasp_pose is None or self._grasp_base_position is None:
+            return False
+
+        self._grasp_retry_index += 1
+        if self._grasp_retry_index > len(self.GRASP_RETRY_HEIGHTS):
+            self.get_logger().error(
+                "Grasp pose is unreachable at every retry height "
+                f"({self.GRASP_RETRY_HEIGHTS}); giving up."
+            )
+            self.current_state = self.STATE_IDLE
+            return False
+
+        # Absolute offset from the original target, NOT an increment on the
+        # previous attempt - otherwise the heights compound and the last one
+        # ends up above the compartment ceiling.
+        lift = self.GRASP_RETRY_HEIGHTS[self._grasp_retry_index - 1]
+        position = self._grasp_base_position.copy()
+        position[2] += lift
+        self.grasp_pose = (position, self.grasp_pose[1])
+
+        self.get_logger().warn(
+            f"Grasp pose unreachable; retrying {lift * 1000:.0f} mm higher "
+            f"(z={position[2]:.4f})."
+        )
+        self.current_state = self.STATE_WAITING_FOR_GRASP
+        self._send_plan_request(self.grasp_pose, "GRASP")
+        return True
 
     def _request_pre_place_motion(self):
         """Request motion to the approach pose above the lower drawer."""
@@ -412,6 +501,10 @@ class TaskPlannerNode(Node):
         elif self.current_state == self.STATE_WAITING_FOR_PLACE:
             self.get_logger().info("Lower-drawer placement motion completed. Opening gripper.")
             self.gripper_command_publisher.publish(Bool(data=False))  # Release the cube
+            # The cube is now in the drawer. Record it so the log makes a later
+            # retrieval sequence obvious; the grasp target is raised
+            # automatically when the low pose is unreachable.
+            self.cube_placed = True
             self.current_state = self.STATE_WAITING_FOR_GRIPPER_OPEN
             # The simulator applies gripper commands in its control loop. Wait
             # for the fingers to actually open before retreating, so the
@@ -455,6 +548,19 @@ class TaskPlannerNode(Node):
         if response.success:
             self.get_logger().info(f"{motion_type} motion plan succeeded; waiting for execution to complete.")
         else:
+            # A GRASP that fails because the pose is out of reach is worth
+            # retrying from a higher target: the cube sits low in the drawer,
+            # and the near IK branch only exists a little higher up. A branch
+            # jump is retried the same way - the pose is reachable only by
+            # swinging a joint through a huge arc, and raising the target is
+            # exactly what moves it back onto the near branch.
+            if motion_type == "GRASP" and (
+                response.message.startswith("IK_UNREACHABLE")
+                or response.message.startswith("IK_BRANCH_JUMP")
+            ):
+                if self._retry_grasp_higher():
+                    return
+
             self.get_logger().warn(f"{motion_type} motion plan failed; resetting to idle state.")
             self.current_state = self.STATE_IDLE
             self.pending_setup_restart = False

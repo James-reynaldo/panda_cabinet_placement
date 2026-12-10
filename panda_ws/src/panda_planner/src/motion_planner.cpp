@@ -50,6 +50,41 @@ constexpr double JOINT_LIMIT_WARNING_DISTANCE = 0.1;
 // would cost more than twice the joint travel.
 constexpr double MAX_MARGIN_PENALTY_RATIO = 2.0;
 
+// Largest single-joint change a grasp may demand before it counts as a branch
+// jump rather than a nearby posture.
+//
+// MAX_MARGIN_PENALTY_RATIO only compares the margin solution against the
+// closest in-limit solution, so it is blind when there is exactly ONE in-limit
+// solution: the ratio is 1.0 and nothing fires. That is precisely the case at
+// the edge of the arm's reach.
+//
+// Measured on the LOWER -> UPPER re-grasp (cube already placed, so the grasp
+// target sits at y = 0.104, deeper than the first grasp at y = -0.08):
+//
+//   grasp depth y   in-limit solutions   nearest solution
+//     0.000                6                0.099 rad
+//     0.020                4                0.227 rad
+//     0.050                4                0.454 rad
+//     0.080                2                0.763 rad   (q2 0.050 rad from limit)
+//     0.104                1                5.764 rad   (near branch GONE)
+//
+// Between y = 0.080 and y = 0.104 the near branch disappears because q2 would
+// have to exceed its 1.6728 rad upper limit - the arm is at full stretch. Only
+// the elbow-down branch survives, and it sits at q5 = +2.723 instead of
+// -2.703: a 5.41 rad (~310 degree) swing on q5. The operator sees the wrist
+// spin almost a full turn instead of the arm moving forward.
+//
+// No amount of trajectory smoothing makes that safe - it sweeps the wrist
+// through the drawer. The pose is simply not reachable in the current branch,
+// so the honest response is to refuse it and say why.
+//
+// The threshold has to clear legitimate long moves. The initial SETUP from the
+// robot's home pose moves q5 by 2.374 rad, so anything at or below that must
+// pass. 3.0 rad (~172 degrees) sits above every legitimate move measured in
+// this workspace and below the 5.41 rad flip, so it only catches a genuine
+// near-full-turn wrist inversion.
+constexpr double MAX_SINGLE_JOINT_JUMP = 3.0;  // rad
+
 // Trajectory timing.
 //
 // OMPL returns a geometric path: waypoints with no notion of how fast to move
@@ -206,7 +241,18 @@ bool isWithinJointLimits(const std::array<double, 7>& q)
     return true;
 }
 
-bool solvePandaIK(
+// Why an IK request failed. The caller needs to tell these apart: a pose that
+// is merely out of reach can be retried from a different height, whereas a
+// branch jump means the pose is reachable only by swinging a joint through a
+// huge arc, which no retry at the same height will fix.
+enum class IkResult
+{
+    Success,
+    NoSolution,     // no in-limit solution at all
+    BranchJump      // a solution exists, but only via a wild single-joint swing
+};
+
+IkResult solvePandaIK(
     const Eigen::Isometry3d& T_base_grasp,
     const std::array<double, 7>& q_actual,
     std::vector<std::array<double, 7>>& q_solution)
@@ -294,7 +340,7 @@ bool solvePandaIK(
     }
 
     if (!found_in_limit_solution)
-        return false;
+        return IkResult::NoSolution;
 
     const auto ik_logger = rclcpp::get_logger("panda_ik");
     if (!found_margin_solution)
@@ -335,6 +381,50 @@ bool solvePandaIK(
         selected_minimum_limit_distance = closest_in_limit_minimum_limit_distance;
     }
 
+    // Reject a solution that swings a single joint through a huge arc.
+    //
+    // The ratio guard above cannot see this case: when only one in-limit
+    // solution exists, the margin solution IS the closest one, so the ratio is
+    // 1.0 and it never fires. But "closest available" can still be a 5.4 rad
+    // wrist flip, which is what the operator sees as the arm rotating almost a
+    // full turn instead of moving forward.
+    //
+    // A grasp is a short, local move. If reaching it needs more than
+    // MAX_SINGLE_JOINT_JUMP on any one joint, the pose is not reachable in the
+    // current branch and executing it would sweep the wrist through the
+    // cabinet. Refuse it and report which joint and by how much, so the caller
+    // can tell "unreachable" apart from "planner failed".
+    {
+        std::size_t worst_joint = 0;
+        double worst_delta = 0.0;
+        for (std::size_t joint = 0; joint < closest_solution.size(); ++joint)
+        {
+            const double delta = std::abs(closest_solution[joint] - q_actual[joint]);
+            if (delta > worst_delta)
+            {
+                worst_delta = delta;
+                worst_joint = joint;
+            }
+        }
+
+        if (worst_delta > MAX_SINGLE_JOINT_JUMP)
+        {
+            RCLCPP_ERROR(
+                ik_logger,
+                "Refusing IK solution: %s would have to move %.4f rad "
+                "(limit %.1f rad) to reach this pose, and no closer in-limit "
+                "solution exists. The target is outside the reachable branch - "
+                "the arm is at full stretch. Solution was [%f, %f, %f, %f, %f, "
+                "%f, %f].",
+                PANDA_JOINT_NAMES[worst_joint], worst_delta,
+                MAX_SINGLE_JOINT_JUMP,
+                closest_solution[0], closest_solution[1], closest_solution[2],
+                closest_solution[3], closest_solution[4], closest_solution[5],
+                closest_solution[6]);
+            return IkResult::BranchJump;
+        }
+    }
+
     RCLCPP_INFO(
         ik_logger,
         "Selected IK solution: [%f, %f, %f, %f, %f, %f, %f]; "
@@ -360,7 +450,7 @@ bool solvePandaIK(
     }
 
     q_solution.push_back(closest_solution);
-    return true;
+    return IkResult::Success;
 }
 
 class MotionPlanner : public rclcpp::Node
@@ -672,10 +762,22 @@ private:
             );
 
             std::vector<std::array<double, 7>> q_solution;
-            if (!solvePandaIK(T_base_grasp, current_joint_states_, q_solution))
+            const IkResult ik_result =
+                solvePandaIK(T_base_grasp, current_joint_states_, q_solution);
+            if (ik_result != IkResult::Success)
             {
                 response->success = false;
-                response->message = "No IK solution found for the requested grasp pose.";
+                // The two failures need different handling upstream. A pose
+                // that is out of reach can be retried from a different height;
+                // a branch jump cannot, because the pose is reachable only by
+                // swinging a joint through a huge arc. Prefix the message so
+                // the caller can tell them apart without a new service field.
+                response->message =
+                    (ik_result == IkResult::BranchJump)
+                        ? "IK_BRANCH_JUMP: the requested pose is reachable only "
+                          "by swinging a single joint through a huge arc."
+                        : "IK_UNREACHABLE: no in-limit IK solution exists for "
+                          "the requested pose.";
                 response->trajectory = trajectory_msgs::msg::JointTrajectory();
                 return;
             }
