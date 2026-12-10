@@ -3,9 +3,14 @@ import numpy as np
 
 class CollisionChecker:
 
-    # Geometries belonging to the Panda that should participate
-    # in environment collision checking.
-    PANDA_GEOMS = {
+    # NOTE: every set below holds MuJoCo *geom* names, not body names.
+    # `check_configuration()` resolves contacts with `geom_id2name()`, so a
+    # body name (e.g. "red_cube_main") would never match and the check would
+    # silently pass for every configuration.
+
+    # Arm link collision geoms. These must never touch the environment or the
+    # object, regardless of whether the red-cube check is enabled.
+    ARM_GEOMS = {
         "robot0_link0_collision",
         "robot0_link1_collision",
         "robot0_link2_collision",
@@ -14,6 +19,11 @@ class CollisionChecker:
         "robot0_link5_collision",
         "robot0_link6_collision",
         "robot0_link7_collision",
+    }
+
+    # Gripper collision geoms. The gripper has to reach the cube in order to
+    # grasp it, so its cube check is gated by `red_cube_collision_enabled`.
+    HAND_GEOMS = {
         "gripper0_hand_collision",
         "gripper0_finger1_collision",
         "gripper0_finger1_pad_collision",
@@ -21,18 +31,12 @@ class CollisionChecker:
         "gripper0_finger2_pad_collision",
     }
 
-    ROBOT_HAND_BODIES = {
-        "robot0_right_hand",
-        "gripper0_right_gripper",
-        "gripper0_eef",
-        "gripper0_leftfinger",
-        "gripper0_finger_joint1_tip",
-        "gripper0_rightfinger",
-        "gripper0_finger_joint2_tip",
-    }
+    # Geometries belonging to the Panda that should participate
+    # in environment collision checking.
+    PANDA_GEOMS = ARM_GEOMS | HAND_GEOMS
 
-    CUBE_BODIES = {
-        "red_cube_main",
+    CUBE_GEOMS = {
+        "red_cube_g0",
     }
 
     TABLE_GEOMS = {
@@ -51,15 +55,26 @@ class CollisionChecker:
     def __init__(self, env):
         self.env = env
 
-    def _geom_body_name(self, geom_id):
-        body_id = self.env.sim.model.geom_bodyid[geom_id]
-        return self.env.sim.model.body_id2name(body_id)
+    def _geom_name(self, geom_id):
+        """Return the MuJoCo geom name for a geom id.
 
-    def _has_hand_cube_contact(self, geom1_name, geom2_name):
+        All name sets in this class are geom names, so contacts must be
+        resolved with `geom_id2name()` (not `body_id2name()`).
+        """
+        return self.env.sim.model.geom_id2name(geom_id)
+
+    def _is_arm_cube_contact(self, geom1_name, geom2_name):
         return (
-            (geom1_name in self.ROBOT_HAND_BODIES and geom2_name in self.CUBE_BODIES)
+            (geom1_name in self.ARM_GEOMS and geom2_name in self.CUBE_GEOMS)
             or
-            (geom2_name in self.ROBOT_HAND_BODIES and geom1_name in self.CUBE_BODIES)
+            (geom2_name in self.ARM_GEOMS and geom1_name in self.CUBE_GEOMS)
+        )
+
+    def _is_hand_cube_contact(self, geom1_name, geom2_name):
+        return (
+            (geom1_name in self.HAND_GEOMS and geom2_name in self.CUBE_GEOMS)
+            or
+            (geom2_name in self.HAND_GEOMS and geom1_name in self.CUBE_GEOMS)
         )
 
     def check_configuration(self, joint_positions, red_cube_collision_enabled=True):
@@ -88,10 +103,17 @@ class CollisionChecker:
 
             contact = self.env.sim.data.contact[i]
 
-            geom1_name = self._geom_body_name(contact.geom1)
-            geom2_name = self._geom_body_name(contact.geom2)
+            geom1_name = self._geom_name(contact.geom1)
+            geom2_name = self._geom_name(contact.geom2)
 
-            if red_cube_collision_enabled and self._has_hand_cube_contact(geom1_name, geom2_name):
+            # Arm links must never touch the object. This is unconditional:
+            # disabling the red-cube check only allows the *gripper* to close
+            # around the cube, it must not let the forearm sweep through it.
+            if self._is_arm_cube_contact(geom1_name, geom2_name):
+                return True
+
+            # Gripper <-> cube, gated so the fingers can reach the object.
+            if red_cube_collision_enabled and self._is_hand_cube_contact(geom1_name, geom2_name):
                 return True
 
             # Panda <-> table

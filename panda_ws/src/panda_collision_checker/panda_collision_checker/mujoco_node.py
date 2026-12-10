@@ -235,26 +235,6 @@ class MujocoNode(Node):
             self.get_logger().error(f"Unexpected error during input device initialization: {e}")
             self.input_device = None
 
-        # Joint position tolerance for trajectory completion (radians)
-        self.position_tolerance = 0.06
-
-        self.cube_pose_publisher = self.create_publisher(PoseStamped, 'cube_pose', 10)
-        self.panda_base_pose_publisher = self.create_publisher(PoseStamped, 'panda_base_pose', 10)
-        self.panda_joint_state_publisher = self.create_publisher(JointState, 'panda_joint_states', 10)
-        self.motion_completed_publisher = self.create_publisher(Bool, '/motion_completed', 10)
-        
-        # Planner mode subscribers
-        self.trajectory_subscriber = self.create_subscription(JointTrajectory, 'joint_trajectory', self.trajectory_callback, 10)
-        
-        self.gripper_command_subscriber = self.create_subscription(Bool, '/gripper_command', self.gripper_command_callback, 10)
-
-        # Track trajectory execution state
-        self._trajectory_completed_published = False
-        self._gripper_closed = False  # Track gripper state
-
-        # Single synchronized simulation/render/publish loop
-        self.sim_timer = self.create_timer(0.05, self.simulation_loop)
-
     def trajectory_callback(self, msg):
         if not msg.points or not msg.joint_names:
             return
