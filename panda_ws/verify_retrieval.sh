@@ -13,7 +13,7 @@
 
 set -o pipefail
 
-WS=/home/reynaldo/Documents/panda_vlm_project/panda_ws
+WS=/home/reynaldo/Documents/panda_cabinet_placement/panda_ws
 OUT=/tmp/verify_retrieval
 PY=/usr/bin/python3
 

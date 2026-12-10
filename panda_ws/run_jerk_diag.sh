@@ -15,7 +15,7 @@
 
 set -o pipefail
 
-WS=/home/reynaldo/Documents/panda_vlm_project/panda_ws
+WS=/home/reynaldo/Documents/panda_cabinet_placement/panda_ws
 OUT=/tmp/jerk_diag
 PY=/usr/bin/python3
 

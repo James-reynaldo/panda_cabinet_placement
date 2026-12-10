@@ -1,4 +1,4 @@
-# panda_vlm_project
+# panda_cabinet_placement
 
 A ROS 2 manipulation stack for a Franka Emika Panda arm in MuJoCo. The robot
 picks a red cube off a table and places it into either the lower or the upper
@@ -9,10 +9,8 @@ sequencing, collision checking, and motion planning — can be tested and
 debugged on its own. Motion planning runs in C++ against OMPL; everything else
 is Python.
 
-> **Status:** the motion pipeline is complete and working. The `vlm` in the
-> repository name refers to the wider project this grew out of; there is no
-> vision-language model in the code yet. The cube pose is read directly from
-> the simulator rather than estimated from images.
+> **Status:** the motion pipeline is complete and working. The cube pose is
+> read directly from the simulator; there is no perception stack yet.
 
 ---
 

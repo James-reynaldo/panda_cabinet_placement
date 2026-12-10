@@ -1,4 +1,17 @@
-from panda_vlm_project.panda_ws.src.panda_collision_checker.panda_collision_checker.Panda_scene import PandaScene
+import os
+import sys
+
+# Make the package importable when this script is run straight from the repo
+# root, without needing a colcon build or an install/setup.bash.
+sys.path.insert(
+    0,
+    os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "panda_ws", "src", "panda_collision_checker",
+    ),
+)
+
+from panda_collision_checker.Panda_scene import PandaScene
 from robosuite.utils.input_utils import input2action
 from robosuite.devices import Keyboard, SpaceMouse
 import robosuite
