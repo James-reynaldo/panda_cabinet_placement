@@ -1,0 +1,7 @@
+git HEAD: a6b7e1f651db92ff76616ccee4366c6ac9d02185
+working tree dirty: yes
+?? eval/
+runs: 20
+timeout per run: 300.0 s
+started: 2026-12-17 02:01:02
+seed: none - the project exposes no seed parameter and OMPL seeds its RNG from the clock
